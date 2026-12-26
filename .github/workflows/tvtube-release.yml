@@ -207,7 +207,9 @@ jobs:
                       "mVideoGridScale = Helpers.parseFloat(split, 1, 1.25f);")
               replace(JAVA / "prefs/MainUIData.java",
                       "return skinId == SKIN_CLASSIC ? COLOR_SCHEME_ELECTRIC_BLUE : COLOR_SCHEME_ELECTRIC_BLUE_GRADIENT;",
-                      "return 5; // Dark Grey (monochrome)")
+                      "return 1; // Dark Grey")
+              replace(JAVA / "prefs/MainUIData.java", "isNewUser ? SKIN_HYBRID : SKIN_CLASSIC",
+                      "isNewUser ? SKIN_MODERN : SKIN_CLASSIC")
               replace(JAVA / "prefs/MainUIData.java", "TOP_BUTTON_DEFAULT = TOP_BUTTON_SEARCH | TOP_BUTTON_BROWSE_ACCOUNTS;",
                       "TOP_BUTTON_DEFAULT = TOP_BUTTON_SEARCH;")
               # The player's top right corner: the clock, then the ending time
