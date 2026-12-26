@@ -203,8 +203,6 @@ jobs:
               replace(JAVA / "misc/DialServer.java", "ElectricEel/1.0", f"{NAME}/1.0")
 
               # The settings a new installation or account starts with
-              replace(JAVA / "prefs/MainUIData.java", "mVideoGridScale = Helpers.parseFloat(split, 1, 1.0f);",
-                      "mVideoGridScale = Helpers.parseFloat(split, 1, 1.25f);")
               replace(JAVA / "prefs/MainUIData.java",
                       "return skinId == SKIN_CLASSIC ? COLOR_SCHEME_ELECTRIC_BLUE : COLOR_SCHEME_ELECTRIC_BLUE_GRADIENT;",
                       "return 1; // Dark Grey")
