@@ -215,6 +215,9 @@ jobs:
                       "mIsGlobalClockEnabled = Helpers.parseBoolean(split, 31, false);")
               replace(JAVA / "prefs/PlayerData.java", "mIsGlobalEndingTimeEnabled = Helpers.parseBoolean(split, 33, true);",
                       "mIsGlobalEndingTimeEnabled = Helpers.parseBoolean(split, 33, false);")
+              # The home screen's top right corner clock
+              replace(JAVA / "prefs/GeneralData.java", "mIsGlobalClockEnabled = Helpers.parseBoolean(split, 31, true);",
+                      "mIsGlobalClockEnabled = Helpers.parseBoolean(split, 31, false);")
 
               # Feedback, releases, source and release notes. The donation link stays Electric Eel's.
               replace(JAVA / "app/presenters/settings/AboutSimpleSettingsPresenter.java", OLD_REPO, args.repo)
