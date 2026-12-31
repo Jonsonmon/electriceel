@@ -205,7 +205,10 @@ jobs:
               # The settings a new installation or account starts with
               replace(JAVA / "prefs/MainUIData.java",
                       "return skinId == SKIN_CLASSIC ? COLOR_SCHEME_ELECTRIC_BLUE : COLOR_SCHEME_ELECTRIC_BLUE_GRADIENT;",
-                      "return 1; // Dark Grey")
+                      "return CustomTheme.CUSTOM_SCHEME_ID;")
+              # Custom starts as the dark grey that Dark Grey was before 33.07.2: background, side menu, accent
+              replace(JAVA / "prefs/MainUIData.java", "decodedCustomTheme : CustomTheme.defaultTheme();",
+                      'decodedCustomTheme : CustomTheme.decode("DF:131313,131313,FF0033");')
               replace(JAVA / "prefs/MainUIData.java", "isNewUser ? SKIN_HYBRID : SKIN_CLASSIC",
                       "isNewUser ? SKIN_MODERN : SKIN_CLASSIC")
               replace(JAVA / "prefs/MainUIData.java", "TOP_BUTTON_DEFAULT = TOP_BUTTON_SEARCH | TOP_BUTTON_BROWSE_ACCOUNTS;",
