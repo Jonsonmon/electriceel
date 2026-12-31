@@ -1,0 +1,560 @@
+name: Release TvTube
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: tvtube-release
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/cygnusx-1-org
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: electriceel
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          path: electriceel
+
+      # Java 24 sources, and Gradle 9.6 doesn't run on a newer one than 25 (as in CI.yml)
+      - name: Set up Java
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      # Before the long build, so a wrong secret fails in seconds
+      - name: Check the signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for name in SIGNING_KEY KEY_STORE_PASSWORD ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then echo "::error::The secret $name is missing"; exit 1; fi
+          done
+          if ! printf '%s' "$SIGNING_KEY" | base64 --decode > "$RUNNER_TEMP/key.jks"; then
+            echo "::error::SIGNING_KEY isn't complete: copy all of key.txt again"; exit 1
+          fi
+          if ! keytool -list -keystore "$RUNNER_TEMP/key.jks" -storepass:env KEY_STORE_PASSWORD -alias "$ALIAS" > /dev/null; then
+            echo "::error::The key doesn't open: check SIGNING_KEY, KEY_STORE_PASSWORD and ALIAS"; exit 1
+          fi
+          {
+            printf 'storeFile=%s\n' "$RUNNER_TEMP/key.jks"
+            printf 'storePassword=%s\n' "$KEY_STORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ALIAS"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+          } > keystore.properties
+
+      # Electric Eel's README changes often: ours is in .github, where GitHub shows it first, and theirs stays as it is
+      - name: Add the TvTube README
+        run: |
+          if [ ! -f .github/README.md ]; then
+            {
+              echo '# TvTube'
+              echo
+              echo 'Unofficial build of [Electric Eel](https://github.com/cygnusx-1-org/electriceel), based on [SmartTube](https://github.com/yuliskov/SmartTube).'
+              echo
+              echo 'Not affiliated with YouTube or Google. [MIT license](../LICENSE).'
+            } > .github/README.md
+            version=$(sed -nE 's/^\s*versionName\s+"([^"]+)".*/\1/p' smarttubetv/build.gradle | head -n 1)
+            if grep -q '^# TvTube' README.md && git fetch -q --depth 1 "$UPSTREAM/electriceel" "refs/tags/$version"; then
+              git checkout -q FETCH_HEAD -- README.md
+            fi
+            git add README.md .github/README.md
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Add the TvTube README"
+            git push -q
+          fi
+
+      # The build needs these two next to the code. For released code: the same version of them, else their newest.
+      - name: Get MediaServiceCore and SharedModules
+        run: |
+          version=$(sed -nE 's/^\s*versionName\s+"([^"]+)".*/\1/p' smarttubetv/build.gradle | head -n 1)
+          branch=()
+          if git fetch -q --depth 1 "$UPSTREAM/electriceel" "refs/tags/$version" &&
+              git diff --quiet FETCH_HEAD HEAD -- . ':!updates' ':!.github' ':!README.md'; then
+            branch=(--branch "$version")
+          fi
+          for repo in MediaServiceCore SharedModules; do
+            git -c advice.detachedHead=false clone -q --depth 1 "${branch[@]}" "$UPSTREAM/$repo" "../$repo"
+            echo "$repo: $(git -C "../$repo" log -1 --format='%h %cs')"
+          done
+
+      - name: Unpack the TvTube script and images
+        run: |
+          mkdir -p tvtube
+          cat > tvtube/brand.py <<'BRAND'
+          #!/usr/bin/env python3
+          """Turns the Electric Eel source into TvTube, during the build.
+
+            brand.py apply --repo OWNER/NAME --tags tags.txt   change name, package ID, links and images;
+                                                               prints the version to build
+            brand.py manifest --repo OWNER/NAME --version V    write the version file the in-app updater reads
+
+          A change that doesn't find its text stops the build: better no release than a half-renamed one.
+          """
+          import argparse
+          import json
+          import re
+          import shutil
+          import sys
+          from pathlib import Path
+
+          NAME = "TvTube"
+          PACKAGE = "org.jonsonmon.tvtube"  # the stable build is PACKAGE + ".stable"
+          OLD_NAME = "Electric Eel"
+          OLD_PACKAGE = "org.cygnusx1.electriceel"
+          OLD_REPO = "cygnusx-1-org/electriceel"
+
+          HERE = Path(__file__).resolve().parent
+          ROOT = HERE.parent
+          GRADLE = ROOT / "smarttubetv/build.gradle"
+          JAVA = ROOT / "common/src/main/java/com/liskovsoft/smartyoutubetv2/common"
+          VARIANTS = ("main", "ststable", "stbeta", "stfdroid")
+          # Each image of the app, and the one of ours it gets
+          IMAGES = {
+              "mipmap-nodpi/app_icon.png": "app_icon.png",
+              "mipmap-nodpi/app_icon_alt.png": "app_icon.png",
+              "mipmap-nodpi-v30/app_icon.png": "app_icon_v30.png",
+              "mipmap-nodpi/app_banner.png": "app_banner.png",
+              "mipmap-nodpi/app_logo.png": "app_logo.png",
+              "mipmap-nodpi/app_logo_semi_red.png": "app_logo.png",
+              "mipmap-nodpi/app_logo_semi_grey.png": "app_logo.png",
+          }
+          UPSTREAM_MANIFEST = ROOT / "updates/electriceel_stable.json"
+          VERSION = re.compile(r"\d+(\.\d+)*")
+
+
+          def fail(message):
+              sys.exit(f"::error::{message}")
+
+
+          def replace(path, old, new):
+              if not path.is_file():
+                  fail(f"{path.relative_to(ROOT)} is gone: Electric Eel changed, brand.py needs an update")
+              text = path.read_text(encoding="utf-8")
+              if old not in text:
+                  fail(f"{old!r} isn't in {path.relative_to(ROOT)}: Electric Eel changed, brand.py needs an update")
+              path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+          def gradle_value(pattern):
+              found = re.search(pattern, GRADLE.read_text(encoding="utf-8"), re.MULTILINE)
+              if not found:
+                  fail("no versionName or versionCode in smarttubetv/build.gradle")
+              return found.group(1)
+
+
+          def key(version):
+              parts = [int(part) for part in version.split(".")]
+              while parts and parts[-1] == 0:
+                  parts.pop()
+              return parts
+
+
+          def next_version(base, tags):
+              """The version itself, or 32.99.2.0.1, 32.99.2.0.2... when it was released already. The updater goes by
+              the number, and the next real version (32.99.2.1 or 32.99.3) is still higher than these."""
+              if base not in tags:
+                  return base
+              parts = base.split(".")
+              parts += ["0"] * (4 - len(parts))
+              number = 1
+              while ".".join(parts + [str(number)]) in tags:
+                  number += 1
+              return ".".join(parts + [str(number)])
+
+
+          def apply(args):
+              base = gradle_value(r'^\s*versionName\s+"([^"]+)"')
+              if not VERSION.fullmatch(base):
+                  fail(f"{base!r} isn't a version like 32.99.2")
+              tags = set(Path(args.tags).read_text(encoding="utf-8").split()) if args.tags else set()
+              version = next_version(base, tags)
+
+              # Package ID, version and APK name
+              replace(GRADLE, f'"{OLD_PACKAGE}', f'"{PACKAGE}')
+              replace(GRADLE, f'versionName "{base}"', f'versionName "{version}"')
+              replace(GRADLE, 'def project = "ElectricEel"', f'def project = "{NAME}"')
+
+              # The name in every language. "electriceel-storage" is another project's name and stays.
+              replace(ROOT / "smarttubetv/src/ststable/res/values/strings.xml", OLD_NAME, NAME)
+              for module in ("smarttubetv", "common", "leanbackassistant"):
+                  for path in sorted((ROOT / module / "src").glob("*/res/values*/strings.xml")):
+                      text = path.read_text(encoding="utf-8")
+                      if OLD_NAME in text:
+                          path.write_text(text.replace(OLD_NAME, NAME), encoding="utf-8")
+
+              # What the TV calls itself to a phone that casts to it
+              replace(JAVA / "misc/DialServer.java", f'MANUFACTURER = "{OLD_NAME}"', f'MANUFACTURER = "{NAME}"')
+              replace(JAVA / "misc/DialServer.java", "ElectricEel/1.0", f"{NAME}/1.0")
+
+              # The settings a new installation or account starts with
+              replace(JAVA / "prefs/MainUIData.java",
+                      "return skinId == SKIN_CLASSIC ? COLOR_SCHEME_ELECTRIC_BLUE : COLOR_SCHEME_ELECTRIC_BLUE_GRADIENT;",
+                      "return 1; // Dark Grey")
+              replace(JAVA / "prefs/MainUIData.java", "isNewUser ? SKIN_HYBRID : SKIN_CLASSIC",
+                      "isNewUser ? SKIN_MODERN : SKIN_CLASSIC")
+              replace(JAVA / "prefs/MainUIData.java", "TOP_BUTTON_DEFAULT = TOP_BUTTON_SEARCH | TOP_BUTTON_BROWSE_ACCOUNTS;",
+                      "TOP_BUTTON_DEFAULT = TOP_BUTTON_SEARCH;")
+              # The player's top right corner: the clock, then the ending time
+              replace(JAVA / "prefs/PlayerData.java", "mIsGlobalClockEnabled = Helpers.parseBoolean(split, 31, true);",
+                      "mIsGlobalClockEnabled = Helpers.parseBoolean(split, 31, false);")
+              replace(JAVA / "prefs/PlayerData.java", "mIsGlobalEndingTimeEnabled = Helpers.parseBoolean(split, 33, true);",
+                      "mIsGlobalEndingTimeEnabled = Helpers.parseBoolean(split, 33, false);")
+              # The home screen's top right corner clock
+              replace(JAVA / "prefs/GeneralData.java", "mIsGlobalClockEnabled = Helpers.parseBoolean(split, 31, true);",
+                      "mIsGlobalClockEnabled = Helpers.parseBoolean(split, 31, false);")
+
+              # Feedback, releases, source and release notes. The donation link stays Electric Eel's.
+              replace(JAVA / "app/presenters/settings/AboutSimpleSettingsPresenter.java", OLD_REPO, args.repo)
+              replace(ROOT / "common/src/main/res/values/release_notes.xml", OLD_REPO, args.repo)
+
+              # The updater
+              (ROOT / "common/src/ststable/res/values/update_urls.xml").write_text(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  "<resources>\n"
+                  '    <string-array name="update_urls">\n'
+                  f"        <item>https://github.com/{args.repo}/releases/latest/download/tvtube.json</item>\n"
+                  "    </string-array>\n"
+                  '    <string-array name="update_url_names" translatable="false">\n'
+                  "        <item>GitHub</item>\n"
+                  "    </string-array>\n"
+                  "</resources>\n", encoding="utf-8")
+
+              # The same images in every variant
+              for target, source in IMAGES.items():
+                  if not (HERE / source).is_file():
+                      fail(f"tvtube/{source} is missing")
+                  found = [path for path in (ROOT / "smarttubetv/src" / v / "res" / target for v in VARIANTS) if path.is_file()]
+                  if not found:
+                      fail(f"{target} is gone: Electric Eel changed, brand.py needs an update")
+                  for path in found:
+                      shutil.copyfile(HERE / source, path)
+
+              print(version)
+
+
+          def manifest(args):
+              base = ".".join(args.version.split(".")[:-1]) if args.version.count(".") == 4 else args.version
+              upstream = json.loads(UPSTREAM_MANIFEST.read_text(encoding="utf-8"))
+              # Electric Eel's own notes, up to the version built here: the highest one is what the updater offers
+              notes = {v: info for v, info in upstream.items() if VERSION.fullmatch(v) and key(v) <= key(args.version)}
+
+              if args.version not in notes:
+                  current = next((v for v in notes if key(v) == key(base)), None)
+                  changelog = ["TvTube rebuild"] if current else ["Updated from Electric Eel"]
+                  notes[args.version] = {"changelog": changelog}
+              notes[args.version]["versionCode"] = int(gradle_value(r"^\s*versionCode\s+(\d+)"))
+
+              url = f"https://github.com/{args.repo}/releases/download/{args.version}/{NAME}_stable_{args.version}_%s.apk"
+              result = {"package": {
+                  "downloadUrlList_arm64-v8a": [url % "arm64-v8a"],
+                  "downloadUrlList_armeabi-v7a": [url % "armeabi-v7a"],
+                  "downloadUrlList": [url % "armeabi-v7a"],
+              }}
+              for v in sorted(notes, key=key, reverse=True):
+                  result[v] = notes[v]
+              Path(args.out).write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+              lines = [f"- {line}" for line in notes[args.version].get("changelog", [])]
+              lines += ["", f"Unofficial build, based on [{OLD_NAME}](https://github.com/{OLD_REPO}) and "
+                            "[SmartTube](https://github.com/yuliskov/SmartTube). Not affiliated with YouTube or Google.",
+                        "", "Most TV boxes need `armeabi-v7a`. Newer 64-bit devices can use `arm64-v8a`."]
+              Path(args.notes).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              commands = parser.add_subparsers(dest="command", required=True)
+              one = commands.add_parser("apply")
+              one.add_argument("--repo", required=True)
+              one.add_argument("--tags")
+              two = commands.add_parser("manifest")
+              two.add_argument("--repo", required=True)
+              two.add_argument("--version", required=True)
+              two.add_argument("--out", required=True)
+              two.add_argument("--notes", required=True)
+              args = parser.parse_args()
+              {"apply": apply, "manifest": manifest}[args.command](args)
+
+
+          if __name__ == "__main__":
+              main()
+          BRAND
+          base64 --decode > tvtube/app_banner.png <<'PNG'
+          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
+          O+iR7i3+AAAAAElFTkSuQmCC
+          PNG
+          base64 --decode > tvtube/app_icon.png <<'PNG'
+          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
+          PNG
+          base64 --decode > tvtube/app_icon_v30.png <<'PNG'
+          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
+          AAAASUVORK5CYII=
+          PNG
+          base64 --decode > tvtube/app_logo.png <<'PNG'
+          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
+          PNG
+
+      - name: Turn it into TvTube
+        id: brand
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/tags.txt"
+          version=$(python3 tvtube/brand.py apply --repo "$GITHUB_REPOSITORY" --tags "$RUNNER_TEMP/tags.txt")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building TvTube $version"
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew :smarttubetv:assembleStstableRelease
+
+      - name: Check the APKs
+        env:
+          VERSION: ${{ steps.brand.outputs.version }}
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p "$RUNNER_TEMP/release"
+          for abi in arm64-v8a armeabi-v7a; do
+            apk="smarttubetv/build/outputs/apk/ststable/release/TvTube_stable_${VERSION}_${abi}.apk"
+            "$tools/apksigner" verify "$apk"
+            info=$("$tools/aapt2" dump badging "$apk")
+            grep -q "name='org.jonsonmon.tvtube.stable'.*versionName='$VERSION'" <<< "$info"
+            grep -q "application-label:'TvTube'" <<< "$info"
+            cp "$apk" "$RUNNER_TEMP/release/"
+          done
+
+      # The release goes public only when all three files are up, so the TV never sees half of it
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.brand.outputs.version }}
+        run: |
+          python3 tvtube/brand.py manifest --repo "$GITHUB_REPOSITORY" --version "$VERSION" \
+            --out "$RUNNER_TEMP/release/tvtube.json" --notes "$RUNNER_TEMP/notes.md"
+          gh release create "$VERSION" "$RUNNER_TEMP"/release/* --repo "$GITHUB_REPOSITORY" \
+            --title "TvTube $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --latest
+
+      - name: Remove the key
+        if: always()
+        run: rm -f keystore.properties "$RUNNER_TEMP/key.jks"
